@@ -1152,6 +1152,11 @@ namespace NandMtpPull
 
         static int Main(string[] args)
         {
+            // Prevent .NET Framework 4 Process.StandardInput from prepending a 3-byte UTF-8 BOM (EF BB BF)
+            // when the host console codepage is 65001 (e.g. Windows UTF-8 locale / GitHub Actions runners).
+            try { Console.InputEncoding = new UTF8Encoding(false); } catch { }
+            try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }
+
             if (args.Length == 0)
             {
                 Console.WriteLine("Usage:");
