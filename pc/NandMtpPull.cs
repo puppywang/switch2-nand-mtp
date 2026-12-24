@@ -55,6 +55,15 @@ namespace NandMtpPull
         [DllImport("libzstd.dll", CallingConvention = CallingConvention.Cdecl)]
         private static extern uint ZSTD_isError(UIntPtr code);
 
+        [DllImport("libzstd.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern uint ZSTD_versionNumber();
+
+        [DllImport("libzstd.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern IntPtr ZSTD_getErrorName(UIntPtr code);
+
+        [DllImport("libzstd.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern ulong ZSTD_getFrameContentSize(IntPtr src, UIntPtr srcSize);
+
         private readonly string _zstdExe;
         private IntPtr _dctx;
         private byte[] _outBuf = new byte[1024 * 1024];
@@ -86,9 +95,11 @@ namespace NandMtpPull
                 var hSrc = GCHandle.Alloc(payload, GCHandleType.Pinned);
                 var hDst = GCHandle.Alloc(_outBuf, GCHandleType.Pinned);
                 UIntPtr rc;
+                ulong fcs = 0;
                 try
                 {
                     IntPtr srcPtr = IntPtr.Add(hSrc.AddrOfPinnedObject(), payloadOff);
+                    fcs = ZSTD_getFrameContentSize(srcPtr, (UIntPtr)payloadLen);
                     rc = ZSTD_decompressDCtx(_dctx, hDst.AddrOfPinnedObject(), (UIntPtr)rawLen, srcPtr, (UIntPtr)payloadLen);
                 }
                 finally
@@ -97,7 +108,16 @@ namespace NandMtpPull
                     hSrc.Free();
                 }
                 if (ZSTD_isError(rc) != 0)
-                    throw new InvalidDataException("libzstd ZSTD_decompressDCtx error code=" + rc.ToUInt64());
+                {
+                    string errName = Marshal.PtrToStringAnsi(ZSTD_getErrorName(rc)) ?? "?";
+                    uint zver = ZSTD_versionNumber();
+                    int hexLen = Math.Min(16, payloadLen);
+                    var hsb = new StringBuilder(hexLen * 3);
+                    for (int hi = 0; hi < hexLen; hi++) hsb.AppendFormat("{0:X2} ", payload[payloadOff + hi]);
+                    throw new InvalidDataException(string.Format(
+                        "libzstd ZSTD_decompressDCtx error code={0} ({1}) libver={2} off={3} payLen={4} rawLen={5} fcs={6} head=[{7}]",
+                        rc.ToUInt64(), errName, zver, payloadOff, payloadLen, rawLen, fcs, hsb.ToString().Trim()));
+                }
                 if ((long)rc.ToUInt64() != rawLen)
                     throw new InvalidDataException("libzstd decompressed size mismatch got=" + rc.ToUInt64() + " expected=" + rawLen);
                 using (var sha = SHA256.Create())
@@ -1048,6 +1068,7 @@ namespace NandMtpPull
                 byte[] f0 = CompressBufferToZstdFrame(zstdExe, zeros, 0, zeros.Length, 1);
                 byte[] f1 = CompressBufferToZstdFrame(zstdExe, pat, 0, pat.Length, 1);
                 byte[] f2 = WrapRawAsUncompressedZstdFrame(rnd, 0, rnd.Length);
+                Console.WriteLine("[INFO] zstdExe={0} f0={1}B f1={2}B f2={3}B", zstdExe, f0.Length, f1.Length, f2.Length);
 
                 byte[] expSha0, expSha1, expSha2, expWhole;
                 using (var sha = SHA256.Create())
