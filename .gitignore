@@ -1,0 +1,11 @@
+build/
+*.o
+*.elf
+*.map
+*.nacp
+*.nro
+*.exe
+*.zip
+*.log
+release-*/
+dist/
