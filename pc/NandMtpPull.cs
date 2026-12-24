@@ -43,69 +43,122 @@ namespace NandMtpPull
 
     internal sealed class ZstdStreamVerifier : IDisposable
     {
-        private readonly Process _proc;
-        private readonly Stream _stdin;
-        private readonly Stream _stdout;
-        private readonly byte[] _readBuf = new byte[1024 * 1024];
+        [DllImport("libzstd.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern IntPtr ZSTD_createDCtx();
+
+        [DllImport("libzstd.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern UIntPtr ZSTD_freeDCtx(IntPtr dctx);
+
+        [DllImport("libzstd.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern UIntPtr ZSTD_decompressDCtx(IntPtr dctx, IntPtr dst, UIntPtr dstCapacity, IntPtr src, UIntPtr srcSize);
+
+        [DllImport("libzstd.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern uint ZSTD_isError(UIntPtr code);
+
+        private readonly string _zstdExe;
+        private IntPtr _dctx;
+        private byte[] _outBuf = new byte[1024 * 1024];
+
+        public bool UsingNativeDll { get { return _dctx != IntPtr.Zero; } }
 
         public ZstdStreamVerifier(string zstdExe)
         {
+            _zstdExe = zstdExe;
+            try
+            {
+                _dctx = ZSTD_createDCtx();
+            }
+            catch (DllNotFoundException)
+            {
+                _dctx = IntPtr.Zero;
+            }
+            catch (BadImageFormatException)
+            {
+                _dctx = IntPtr.Zero;
+            }
+        }
+
+        public byte[] VerifyFrame(byte[] payload, int payloadOff, int payloadLen, int rawLen)
+        {
+            if (_dctx != IntPtr.Zero)
+            {
+                if (_outBuf.Length < rawLen) _outBuf = new byte[rawLen];
+                var hSrc = GCHandle.Alloc(payload, GCHandleType.Pinned);
+                var hDst = GCHandle.Alloc(_outBuf, GCHandleType.Pinned);
+                UIntPtr rc;
+                try
+                {
+                    IntPtr srcPtr = IntPtr.Add(hSrc.AddrOfPinnedObject(), payloadOff);
+                    rc = ZSTD_decompressDCtx(_dctx, hDst.AddrOfPinnedObject(), (UIntPtr)rawLen, srcPtr, (UIntPtr)payloadLen);
+                }
+                finally
+                {
+                    hDst.Free();
+                    hSrc.Free();
+                }
+                if (ZSTD_isError(rc) != 0)
+                    throw new InvalidDataException("libzstd ZSTD_decompressDCtx error code=" + rc.ToUInt64());
+                if ((long)rc.ToUInt64() != rawLen)
+                    throw new InvalidDataException("libzstd decompressed size mismatch got=" + rc.ToUInt64() + " expected=" + rawLen);
+                using (var sha = SHA256.Create())
+                    return sha.ComputeHash(_outBuf, 0, rawLen);
+            }
+
+            // Safe one-shot per-frame zstd.exe fallback (closes stdin per frame so v1.5.7 never deadlocks on pipe buffering).
             var psi = new ProcessStartInfo
             {
-                FileName = zstdExe,
-                Arguments = "-dc",
+                FileName = _zstdExe,
+                Arguments = "-q -d -c",
                 UseShellExecute = false,
                 RedirectStandardInput = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 CreateNoWindow = true
             };
-            _proc = Process.Start(psi);
-            _stdin = _proc.StandardInput.BaseStream;
-            _stdout = _proc.StandardOutput.BaseStream;
-        }
-
-        public byte[] VerifyFrame(byte[] payload, int payloadOff, int payloadLen, int rawLen)
-        {
-            // Write frame concurrently with reading decompressed bytes to avoid pipe deadlocks.
-            Exception writeEx = null;
-            var writer = Task.Run(() =>
+            using (var proc = Process.Start(psi))
             {
-                try
+                Exception writeEx = null;
+                var writer = Task.Run(() =>
                 {
-                    _stdin.Write(payload, payloadOff, payloadLen);
-                    _stdin.Flush();
-                }
-                catch (Exception ex) { writeEx = ex; }
-            });
-
-            using (var sha = SHA256.Create())
-            {
-                int rem = rawLen;
-                while (rem > 0)
-                {
-                    int ask = Math.Min(rem, _readBuf.Length);
-                    int got = _stdout.Read(_readBuf, 0, ask);
-                    if (got <= 0)
+                    try
                     {
-                        writer.Wait();
-                        throw new InvalidDataException("zstd -dc ended early (remaining=" + rem + ")");
+                        proc.StandardInput.BaseStream.Write(payload, payloadOff, payloadLen);
+                        proc.StandardInput.BaseStream.Close();
                     }
-                    sha.TransformBlock(_readBuf, 0, got, null, 0);
-                    rem -= got;
+                    catch (Exception ex) { writeEx = ex; }
+                });
+                var errTask = Task.Run(() => proc.StandardError.ReadToEnd());
+
+                using (var sha = SHA256.Create())
+                {
+                    int rem = rawLen;
+                    while (rem > 0)
+                    {
+                        int ask = Math.Min(rem, _outBuf.Length);
+                        int got = proc.StandardOutput.BaseStream.Read(_outBuf, 0, ask);
+                        if (got <= 0) break;
+                        sha.TransformBlock(_outBuf, 0, got, null, 0);
+                        rem -= got;
+                    }
+                    sha.TransformFinalBlock(new byte[0], 0, 0);
+                    writer.Wait();
+                    string errTxt = errTask.Result;
+                    proc.WaitForExit();
+                    if (writeEx != null) throw writeEx;
+                    if (proc.ExitCode != 0 || rem != 0)
+                        throw new InvalidDataException("zstd -q -d -c failed rc=" + proc.ExitCode + " rem=" + rem + " err=" + errTxt);
+                    return sha.Hash;
                 }
-                sha.TransformFinalBlock(new byte[0], 0, 0);
-                writer.Wait();
-                if (writeEx != null) throw writeEx;
-                return sha.Hash;
             }
         }
 
         public void Dispose()
         {
-            try { _stdin.Close(); } catch { }
-            try { if (!_proc.WaitForExit(3000)) _proc.Kill(); } catch { }
-            try { _proc.Dispose(); } catch { }
+            if (_dctx != IntPtr.Zero)
+            {
+                try { ZSTD_freeDCtx(_dctx); } catch { }
+                _dctx = IntPtr.Zero;
+            }
         }
     }
 
@@ -1011,9 +1064,11 @@ namespace NandMtpPull
                     }
                 }
 
+                string verifierMode;
                 using (var v = new ZstdStreamVerifier(zstdExe))
                 using (var fs = File.Create(zstFile))
                 {
+                    verifierMode = v.UsingNativeDll ? "libzstd.dll" : "zstd.exe fallback";
                     if (!BytesEqual(v.VerifyFrame(f0, 0, f0.Length, zeros.Length), expSha0, 0, 32)) throw new Exception("f0 sha");
                     fs.Write(f0, 0, f0.Length);
                     if (!BytesEqual(v.VerifyFrame(f1, 0, f1.Length, pat.Length), expSha1, 0, 32)) throw new Exception("f1 sha");
@@ -1021,7 +1076,7 @@ namespace NandMtpPull
                     if (!BytesEqual(v.VerifyFrame(f2, 0, f2.Length, rnd.Length), expSha2, 0, 32)) throw new Exception("f2 sha");
                     fs.Write(f2, 0, f2.Length);
                 }
-                Console.WriteLine("[PASS] Persistent ZstdStreamVerifier OK (zero={0}B, pat={1}B, raw-wrap={2}B)", f0.Length, f1.Length, f2.Length);
+                Console.WriteLine("[PASS] ZstdStreamVerifier [{0}] OK (zero={1}B, pat={2}B, raw-wrap={3}B)", verifierMode, f0.Length, f1.Length, f2.Length);
 
                 // Verify with official zstd.exe -t and full decompress SHA-256
                 string decFile = Path.Combine(tmp, "mixed.bin");

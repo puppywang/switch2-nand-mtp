@@ -16,6 +16,7 @@ env:
 jobs:
   build-switch2:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -48,6 +49,7 @@ jobs:
 
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -63,15 +65,16 @@ jobs:
             pc\NandMtpPull.cs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Bundle official zstd.exe v${{ env.ZSTD_VERSION }}
+      - name: Bundle official zstd.exe + libzstd.dll v${{ env.ZSTD_VERSION }}
         shell: pwsh
         run: |
-          $url = "https://github.com/facebook/zstd/releases/download/v$env:ZSTD_VERSION/zstd-v$env:ZSTD_VERSION-win64.zip"
+          $url = "https://github.com/meta/zstd/releases/download/v$env:ZSTD_VERSION/zstd-v$env:ZSTD_VERSION-win64.zip"
           $zip = "$env:TEMP\zstd-win64.zip"
           Invoke-WebRequest -Uri $url -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath "$env:TEMP\zstd-extract" -Force
           $zdir = Join-Path "$env:TEMP\zstd-extract" "zstd-v$env:ZSTD_VERSION-win64"
           Copy-Item -LiteralPath (Join-Path $zdir "zstd.exe") -Destination "dist\zstd.exe" -ErrorAction Stop
+          Copy-Item -LiteralPath (Join-Path $zdir "dll\libzstd.dll") -Destination "dist\libzstd.dll" -ErrorAction Stop
           if (Test-Path -LiteralPath (Join-Path $zdir "LICENSE")) {
             Copy-Item -LiteralPath (Join-Path $zdir "LICENSE") -Destination "dist\zstd-LICENSE.txt" -ErrorAction Stop
           }
